@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -27,6 +28,11 @@ PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "").strip()
 PANEL_USER = os.environ.get("PANEL_USER", "admin").strip() or "admin"
 REQUIRE_AUTH_ON_RENDER = os.environ.get("REQUIRE_AUTH", "1").strip() not in ("0", "false", "no")
 
+SELF_PING_ENABLED = os.environ.get("SELF_PING", "1").strip() not in ("0", "false", "no")
+PING_INTERVAL = max(30, int(os.environ.get("PING_INTERVAL", "300")))  # ডিফল্ট ৫ মিনিট
+AUTO_RESTART_ENABLED = os.environ.get("AUTO_RESTART", "1").strip() not in ("0", "false", "no")
+AUTO_RESTART_INTERVAL = max(60, int(os.environ.get("AUTO_RESTART_INTERVAL", "600")))  # ডিফল্ট ১০ মিনিট
+
 REGIONS = ["BD", "IND", "PK", "SG", "ID", "TH", "VN", "TW", "ME", "BR", "SAC", "CIS", "EU", "US", "LK"]
 DEFAULT_ADMIN = "10914152209"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -34,6 +40,7 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 lock = threading.Lock()
 proc = None
 started_at = 0.0
+last_auto_restart_at = 0.0
 logs = collections.deque(maxlen=3000)
 total = 0
 PUBLIC_URL = ""
@@ -136,7 +143,7 @@ def is_running() -> bool:
 
 
 def start_bot():
-    global proc, started_at
+    global proc, started_at, last_auto_restart_at
     if is_running():
         return False, "বট আগে থেকেই চালু আছে"
     acc = load_acc()
@@ -164,7 +171,9 @@ def start_bot():
         env=env,
         start_new_session=True,
     )
-    started_at = time.time()
+    now = time.time()
+    started_at = now
+    last_auto_restart_at = now
     add_log("▶ বট চালু করা হচ্ছে...")
     threading.Thread(target=reader, args=(proc,), daemon=True).start()
     return True, "চালু হচ্ছে"
@@ -186,6 +195,48 @@ def stop_bot(force: bool = False):
     except Exception:
         pass
     return True, "বন্ধ করা হয়েছে"
+
+
+def _resolve_ping_targets() -> list[str]:
+    raw = (os.environ.get("PING_URL") or "").strip()
+    if raw:
+        urls = [u.strip() for u in raw.split(",") if u.strip()]
+    elif PUBLIC_URL and not PUBLIC_URL.startswith(("http://localhost", "http://127.0.0.1")):
+        urls = [f"{PUBLIC_URL.rstrip('/')}/health"]
+    else:
+        urls = [f"http://127.0.0.1:{PORT}/health"]
+    return urls
+
+
+def _self_ping_loop():
+    if not SELF_PING_ENABLED:
+        return
+    time.sleep(10)
+    while True:
+        targets = _resolve_ping_targets()
+        for url in targets:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "RIDUU-SelfPing/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    add_log(f"🔁 Self-ping {url} -> {resp.status}")
+            except Exception as e:
+                add_log(f"⚠️ Self-ping failed ({url}): {e}")
+        time.sleep(PING_INTERVAL)
+
+
+def _auto_restart_loop():
+    if not AUTO_RESTART_ENABLED:
+        return
+    while True:
+        time.sleep(15)
+        if not is_running():
+            continue
+        elapsed = time.time() - (last_auto_restart_at or started_at)
+        if elapsed >= AUTO_RESTART_INTERVAL:
+            add_log(f"🔄 Auto-restart: {AUTO_RESTART_INTERVAL}s পূর্ণ হয়েছে, বট রিস্টার্ট হচ্ছে...")
+            stop_bot(False)
+            time.sleep(1.5)
+            start_bot()
 
 
 def load_html() -> str:
@@ -235,13 +286,21 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
+        u = urlparse(self.path)
+        if u.path in ("/health", "/healthz"):
+            return self._json({
+                "ok": True,
+                "running": is_running(),
+                "public_url": PUBLIC_URL,
+                "self_ping": SELF_PING_ENABLED,
+                "ping_interval": PING_INTERVAL,
+                "auto_restart": AUTO_RESTART_ENABLED,
+                "auto_restart_interval": AUTO_RESTART_INTERVAL,
+            })
         if not self._auth():
             return
-        u = urlparse(self.path)
 
-        if u.path in ("/", "/health", "/healthz"):
-            if u.path in ("/health", "/healthz"):
-                return self._json({"ok": True, "running": is_running(), "public_url": PUBLIC_URL})
+        if u.path == "/":
             b = load_html().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -265,6 +324,9 @@ class H(BaseHTTPRequestHandler):
                 "has_password": bool(a.get("password")),
                 "auth_enabled": self._auth_required(),
                 "panel_user": PANEL_USER,
+                "self_ping": SELF_PING_ENABLED,
+                "auto_restart": AUTO_RESTART_ENABLED,
+                "auto_restart_interval": AUTO_RESTART_INTERVAL,
             })
 
         elif u.path == "/api/logs":
@@ -340,14 +402,20 @@ if __name__ == "__main__":
     if is_render() and REQUIRE_AUTH_ON_RENDER:
         ensure_password()
 
+    threading.Thread(target=_self_ping_loop, daemon=True).start()
+    threading.Thread(target=_auto_restart_loop, daemon=True).start()
+
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     print("=" * 55)
     print("🤖 riduu চালু হয়েছে")
     print("=" * 55)
     print(f"🌐 Render / Panel URL : {PUBLIC_URL}")
+    print(f"🩺 Health URL         : {PUBLIC_URL}/health")
     print(f"🔌 API Base URL       : {PUBLIC_URL}/api")
     if PANEL_PASSWORD:
         print(f"🔐 Login              : user={PANEL_USER} | pass={PANEL_PASSWORD}")
+    print(f"🔁 Self-Ping          : {'ON' if SELF_PING_ENABLED else 'OFF'} ({PING_INTERVAL}s)")
+    print(f"🔄 Auto-Restart       : {'ON' if AUTO_RESTART_ENABLED else 'OFF'} ({AUTO_RESTART_INTERVAL}s)")
     print("📌 Accounts → SAVE → Start")
     print(f"💾 Data Dir           : {DATA_DIR}")
     print("=" * 55)
